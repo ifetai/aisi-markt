@@ -79,7 +79,7 @@ def load_images():
         for f in sorted(folder.iterdir()) if folder.is_dir() else []:
             if f.suffix.lower() in exts:
                 iid = f"r1-{verdict}-{f.stem}"
-                images[iid] = {"id": iid, "round": 1, "truth": verdict, "data": prepared(f), "thumb": prepared(f, 500, 1.4)}
+                images[iid] = {"id": iid, "round": 1, "truth": verdict, "data": prepared(f), "thumb": prepared(f, 500, 1.4), "tile": prepared(f, 700, 2.3)}
                 r1.append(iid)
     folder = CONTENT / "runde2"
     for f in sorted(folder.iterdir()) if folder.is_dir() else []:
@@ -176,13 +176,22 @@ class Store:
         r1 = {i: {"id": i, "truth": IMAGES[i]["truth"], "relevant": 0, "irrelevant": 0} for i in ROUND1}
         r2 = {i: {"id": i, "truth": IMAGES[i]["truth"], "values": []} for i in ROUND2}
         people = set()
+        per = {}  # pro Person: Treffer Runde 1 und Abweichungen Runde 2
         for a in answers:
             people.add(a["pid"])
+            pp = per.setdefault(a["pid"], {"r1_ok": 0, "r1_n": 0, "r2_err": []})
+            img = IMAGES[a["id"]]
+            if img["round"] == 1:
+                pp["r1_n"] += 1
+                pp["r1_ok"] += a["value"] == img["truth"]
+            else:
+                pp["r2_err"].append(abs(a["value"] - img["truth"]))
             if a["id"] in r1:
                 r1[a["id"]][a["value"]] += 1
             elif a["id"] in r2:
                 r2[a["id"]]["values"].append(a["value"])
-        return {"participants": len(people), "answers": len(answers), "r1": list(r1.values()), "r2": list(r2.values())}
+        return {"participants": len(people), "answers": len(answers), "r1": list(r1.values()), "r2": list(r2.values()),
+                "people": list(per.values())}
 
     def csv(self):
         with self.lock:
@@ -469,40 +478,157 @@ def play():
 # Grossbildschirm: eine Seite, oben die Zahlen, darunter live beide Runden
 # =====================================================================
 def screen():
-    st.markdown('<style>.block-container{padding:1.2rem 2rem 2rem 2rem;max-width:100%;}</style>', unsafe_allow_html=True)
-    top, side = st.columns([5, 1], gap="large")
+    """Grossbildschirm fuer 1920 x 1080: alles auf einer Seite ohne Scrollen, links Runde 1, rechts Runde 2."""
+    st.markdown('<style>.block-container{padding:0.9rem 1.6rem 0 1.6rem;max-width:100%;}'
+                '[data-testid="stVerticalBlock"]{gap:0.55rem;}</style>', unsafe_allow_html=True)
+    head, side = st.columns([6, 1], gap="medium")
     with side:
-        url = join_url()
-        st.markdown(f'<div style="background:{NAVY};color:#fff;border-radius:6px;padding:10px;text-align:center;'
-                    f'font-size:22px;font-weight:700">Mach mit!</div>', unsafe_allow_html=True)
-        st.image(qr_png(url), width="stretch")
-        st.caption("QR-Code scannen und auf dem Handy mitspielen")
-    with top:
-        st.markdown('<p class="kicker" style="font-size:15px">AISI · AI in der Streckeninspektion</p>'
-                    '<h1 style="margin:0 0 4px;font-size:2.6rem">Erkennst du, was ein Defekt ist?</h1>'
-                    '<p style="font-size:20px;color:#333;margin:0 0 12px">Beurteile echte Risse in Betonschwellen, '
-                    'aufgenommen vom Messzug. Hier siehst du live, wie alle geurteilt haben.</p>', unsafe_allow_html=True)
-        kpis()
-    results()
+        st.image(qr_png(join_url()), width=170)
+        show = st.toggle("Lösungen zeigen", key="show_solutions")
+    with head:
+        st.markdown('<div style="display:flex;align-items:baseline;gap:18px;flex-wrap:wrap">'
+                    '<h1 style="margin:0;font-size:2.4rem;line-height:1.1">Erkennst du, was ein Defekt ist?</h1>'
+                    f'<span style="font-size:20px;color:{RED_D};font-weight:700">QR-Code scannen und mitspielen</span></div>',
+                    unsafe_allow_html=True)
+        screen_kpis(show)
+    left, right = st.columns([1.1, 1], gap="large")
+    with left:
+        screen_round1(show)
+    with right:
+        screen_round2()
+
+
+def kpi(value, label, color=NAVY):
+    return (f'<div class="card" style="padding:12px 16px;margin:0;height:100%"><p style="font-size:40px;font-weight:700;'
+            f'color:{color};margin:0;line-height:1">{value}</p><p style="font-size:16px;margin:4px 0 0;line-height:1.25">{label}</p></div>')
+
+
+@st.fragment(run_every="4s")
+def screen_kpis(show):
+    stt = STORE.stats()
+    r1n = sum(x["relevant"] + x["irrelevant"] for x in stt["r1"])
+    r1_ok = sum(x["relevant"] if x["truth"] == "relevant" else x["irrelevant"] for x in stt["r1"])
+    errs = [abs(v - x["truth"]) for x in stt["r2"] for v in x["values"]]
+    cards = [kpi(stt["participants"], "Personen haben mitgemacht"),
+             kpi(r1n, "Risse beurteilt"),
+             kpi(sum(len(x["values"]) for x in stt["r2"]), "Rissbreiten geschätzt"),
+             kpi(f"{fmt(sum(errs) / len(errs))} mm" if errs else "–", "liegen wir beim Schätzen im Schnitt daneben", RED)]
+    if show:
+        cards.insert(3, kpi(f"{pct(r1_ok, r1n)} %" if r1n else "–", "der Urteile gleich wie das Fach", GREEN))
+    for c, html in zip(st.columns(len(cards)), cards):
+        c.markdown(html, unsafe_allow_html=True)
+
+
+def panel_title(title, line):
+    st.markdown(f'<div style="border-top:4px solid {NAVY};padding-top:8px"><h2 style="margin:0;font-size:1.9rem">{title}</h2>'
+                f'<p style="font-size:19px;margin:4px 0 0;min-height:28px">{line}</p></div>', unsafe_allow_html=True)
+
+
+@st.fragment(run_every="4s")
+def screen_round1(show):
+    stt = STORE.stats()
+    by_id = {x["id"]: x for x in stt["r1"]}
+    items = []
+    for k, iid in enumerate(mixed(list(by_id)), start=1):
+        x = by_id[iid]
+        n = x["relevant"] + x["irrelevant"]
+        items.append({**x, "nr": k, "n": n, "p": pct(x["relevant"], n)})
+    judged = [x for x in items if x["n"]]
+    hot = min(judged, key=lambda x: abs(x["p"] - 50)) if judged else None
+    if not judged:
+        line = "Noch keine Antworten."
+    elif show:
+        wrong = [x for x in judged if (x["p"] > 50) != (x["truth"] == "relevant") and x["p"] != 50]
+        line = (f"Bei <b>{len(wrong)} von {len(judged)}</b> Bildern entscheidet die Mehrheit anders als das Fach."
+                if wrong else "Bei allen Bildern entscheidet die Mehrheit wie das Fach.")
+    else:
+        line = f"Am uneinigsten sind wir bei <b>Bild {hot['nr']}</b> ({hot['p']} : {100 - hot['p']})."
+    panel_title("Runde 1 · Ist der Riss relevant?", line)
+    st.markdown(f'<p style="margin:6px 0 4px;font-size:16px"><span class="tag" style="background:{COL_REL}">relevant</span> '
+                f'<span class="tag" style="background:{COL_NREL}">nicht relevant</span> &nbsp;so hat das Publikum geurteilt</p>',
+                unsafe_allow_html=True)
+    for row in range(0, len(items), 3):
+        for c, x in zip(st.columns(3, gap="small"), items[row:row + 3]):
+            with c:
+                st.image(IMAGES[x["id"]]["tile"], width="stretch")
+                if show:
+                    ok = x["n"] and x["p"] != 50 and (x["p"] > 50) == (x["truth"] == "relevant")
+                    fach = "relevant" if x["truth"] == "relevant" else "nicht relevant"
+                    mark = (f'<span style="color:{GREEN};font-weight:700;font-size:22px">✓</span>' if ok else
+                            f'<span style="color:{RED};font-weight:700;font-size:22px">✗</span>' if x["n"] and x["p"] != 50 else "")
+                    head = (f'<span class="tag" style="background:{COL_REL if x["truth"] == "relevant" else COL_NREL};'
+                            f'font-size:13px">Fach: {fach}</span> {mark}')
+                else:
+                    head = f'<span style="font-size:15px;font-weight:700">Bild {x["nr"]}</span>'
+                    if hot and x["id"] == hot["id"] and x["n"] >= 3:
+                        head += f' <span class="tag" style="background:{AMBER};color:#1F1F1F;font-size:12px">am uneinigsten</span>'
+                if x["n"]:
+                    body = (f'<div style="display:flex;height:14px;border-radius:3px;overflow:hidden;margin:4px 0 2px">'
+                            f'<div style="width:{x["p"]}%;background:{COL_REL}"></div>'
+                            f'<div style="width:{100 - x["p"]}%;background:{COL_NREL}"></div></div>'
+                            f'<p style="margin:0;font-size:17px;line-height:1.2"><b style="color:{RED_D}">{x["p"]} %</b> : '
+                            f'<b style="color:#00762E">{100 - x["p"]} %</b> <span style="font-size:13px;color:#555">'
+                            f'({x["n"]})</span></p>')
+                else:
+                    body = '<p style="margin:4px 0 0;font-size:15px;color:#555">noch keine Antworten</p>'
+                st.markdown(f'<div style="margin:-4px 0 12px">{head}{body}</div>', unsafe_allow_html=True)
+
+
+@st.fragment(run_every="4s")
+def screen_round2():
+    stt = STORE.stats()
+    widths = sorted(x["truth"] for x in stt["r2"])
+    # Risse in drei gleich grosse Gruppen nach tatsaechlicher Breite
+    cuts = [widths[len(widths) // 3], widths[2 * len(widths) // 3]] if widths else [0, 0]
+    names = ["Feine Risse", "Mittlere Risse", "Breite Risse"]
+    lower = ["feine Risse", "mittlere", "breite"]
+
+    def group(w):
+        return 0 if w < cuts[0] else (1 if w < cuts[1] else 2)
+
+    ranges = [[w for w in widths if group(w) == g] for g in range(3)]
+    pairs = [[], [], []]
+    for x in stt["r2"]:
+        for v in x["values"]:
+            pairs[group(x["truth"])].append((x["truth"], v))
+    have = [g for g in range(3) if pairs[g]]
+    if not have:
+        panel_title("Runde 2 · Wie breit ist der Riss?", "Noch keine Schätzungen.")
+        return
+    true_m = {g: sum(t for t, _ in pairs[g]) / len(pairs[g]) for g in have}
+    est_m = {g: sum(v for _, v in pairs[g]) / len(pairs[g]) for g in have}
+    parts = []
+    for g in have:
+        d = est_m[g] - true_m[g]
+        word = "ziemlich genau" if abs(d) < 0.3 else ("zu breit" if d > 0 else "zu schmal")
+        parts.append(f"{lower[g]} <b>{word}</b>")
+    panel_title("Runde 2 · Wie breit ist der Riss?", "Wir schätzen " + ", ".join(parts) + ".")
+    labels = [f"{names[g]}<br>{fmt(min(ranges[g]))} bis {fmt(max(ranges[g]))} mm" for g in have]
+    fig = go.Figure()
+    fig.add_trace(go.Bar(name="Tatsächliche Breite", x=labels, y=[true_m[g] for g in have], marker_color=RED,
+                         text=[f"{fmt(true_m[g])} mm" for g in have], textposition="outside"))
+    fig.add_trace(go.Bar(name="Schätzung Publikum", x=labels, y=[est_m[g] for g in have], marker_color=NAVY,
+                         text=[f"{fmt(est_m[g])} mm" for g in have], textposition="outside"))
+    top = max(list(true_m.values()) + list(est_m.values()))
+    fig.update_layout(
+        barmode="group", bargap=0.3, bargroupgap=0.08, height=540, margin=dict(l=60, r=10, t=50, b=80),
+        plot_bgcolor="white", font=dict(family="Arial", size=20, color="#1F1F1F"),
+        legend=dict(orientation="h", x=0, y=1.12, font=dict(size=20)),
+        xaxis=dict(tickfont=dict(size=19)),
+        yaxis=dict(title=dict(text="Rissbreite in mm (Durchschnitt)", font=dict(size=18)), range=[0, top * 1.22 + 0.2],
+                   gridcolor="#E3E3E3", tickfont=dict(size=17)),
+        uniformtext=dict(minsize=18, mode="show"),
+    )
+    st.plotly_chart(fig, theme=None, config={"displayModeBar": False, "staticPlot": True}, key="r2groups")
+    n = sum(len(p) for p in pairs)
+    st.markdown(f'<p style="font-size:15px;color:#555;margin:-8px 0 0">Durchschnitt aus {n} Schätzungen. '
+                f'Die {len(widths)} Risse sind nach ihrer tatsächlichen Breite in drei gleich grosse Gruppen eingeteilt.</p>',
+                unsafe_allow_html=True)
 
 
 def card(value, label, color=NAVY):
     return (f'<div class="card" style="padding:20px 22px;height:100%"><p style="font-size:52px;font-weight:700;color:{color};'
             f'margin:0;line-height:1">{value}</p><p style="font-size:19px;margin:6px 0 0">{label}</p></div>')
-
-
-@st.fragment(run_every="4s")
-def kpis():
-    stt = STORE.stats()
-    r1n = sum(x["relevant"] + x["irrelevant"] for x in stt["r1"])
-    r2n = sum(len(x["values"]) for x in stt["r2"])
-    errs = [abs(v - x["truth"]) for x in stt["r2"] for v in x["values"]]
-    c = st.columns(4)
-    c[0].markdown(card(stt["participants"], "Personen haben mitgemacht"), unsafe_allow_html=True)
-    c[1].markdown(card(r1n, "Risse beurteilt (Runde 1)"), unsafe_allow_html=True)
-    c[2].markdown(card(r2n, "Rissbreiten geschätzt (Runde 2)"), unsafe_allow_html=True)
-    c[3].markdown(card(f"{fmt(sum(errs) / len(errs))} mm" if errs else "–",
-                       "liegen wir beim Schätzen der Rissbreite im Schnitt daneben", color=RED), unsafe_allow_html=True)
 
 
 def section(title, sub):
@@ -517,8 +643,10 @@ def mixed(ids):
 
 @st.fragment(run_every="4s")
 def results():
-    stt = STORE.stats()
-    reveal = getattr(STORE, "reveal", False)
+    render_results(STORE.stats(), False)
+
+
+def render_results(stt, reveal):
 
     # ---------- Runde 1 ----------
     by_id = {x["id"]: x for x in stt["r1"]}
@@ -584,7 +712,7 @@ def results():
            "Die Legende zeigt, welches Zeichen was bedeutet. Je weiter Schätzungen und tatsächliche Breite auseinanderliegen, "
            "desto schwieriger ist es, die Breite von Auge zu beurteilen.")
     section("Runde 2 · Wie breit ist der Riss?", sub)
-    if not r2:
+    if not r2 or not n_est:  # ohne Schaetzungen kein Diagramm, sonst stehen nur die Loesungen da
         return
     xs = list(range(1, len(r2) + 1))
     labels = [f"Riss {i}<br>{fmt(x['truth'])} mm" for i, x in zip(xs, r2)]
@@ -626,40 +754,79 @@ def admin():
     if st.query_params.get("key", "") != ADMIN_KEY:
         st.error("Moderation: Link mit ?view=admin&key=... öffnen.")
         return
-    st.title("AISI Marktstand · Moderation")
-    stt = STORE.stats()
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Teilnahmen", stt["participants"])
-    c2.metric("Antworten", stt["answers"])
-    c3.metric("Google Sheets", "verbunden" if STORE.ws is not None and not STORE.sheet_error else "nicht aktiv")
+    st.markdown('<style>.block-container{padding:1.2rem 2rem 2rem 2rem;max-width:100%;}</style>', unsafe_allow_html=True)
+    st.title("AISI Marktstand · Statistik und Moderation")
+    st.caption("Hier siehst du alle Ergebnisse mit den richtigen Antworten, live. Dieselbe Statistik erscheint auf dem "
+               f"Grossbildschirm ({join_url()}?view=screen), wenn dort der Schalter „Lösungen und Statistik zeigen“ an ist.")
+    admin_stats()
+
+    st.divider()
+    st.subheader("Einstellungen und Daten")
+
+    st.metric("Google Sheets", "verbunden" if STORE.ws is not None and not STORE.sheet_error else "nicht aktiv")
     if STORE.sheet_error:
         st.warning(f"Google Sheets: {STORE.sheet_error}")
-
-    st.caption(f"Grossbildschirm: {join_url()}?view=screen (im Browser mit F11 auf Vollbild)")
-
-    def set_reveal():
-        STORE.reveal = st.session_state.reveal_toggle
-
-    st.toggle("Urteil des Fachs in Runde 1 auf dem Grossbildschirm zeigen",
-              value=getattr(STORE, "reveal", False), key="reveal_toggle", on_change=set_reveal)
-    st.caption("Standard ist aus, damit niemand die Lösungen abschaut. Die tatsächlichen Rissbreiten in Runde 2 sind immer sichtbar.")
-
-    st.subheader("Runde 1 · Relevant oder nicht?")
-    st.dataframe([{"Bild": x["id"], "Fach": x["truth"], "relevant": x["relevant"], "nicht relevant": x["irrelevant"],
-                   "Einigkeit": f'{pct(max(x["relevant"], x["irrelevant"]), x["relevant"] + x["irrelevant"])}%'}
-                  for x in stt["r1"]], hide_index=True, width="stretch")
-    st.subheader("Runde 2 · Rissbreite")
-    st.dataframe([{"Bild": x["id"], "Breite (mm)": x["truth"], "Schätzungen": len(x["values"]),
-                   "Mittelwert (mm)": round(sum(x["values"]) / len(x["values"]), 1) if x["values"] else None,
-                   "Abweichung (mm)": round(sum(abs(v - x["truth"]) for v in x["values"]) / len(x["values"]), 1) if x["values"] else None}
-                  for x in stt["r2"]], hide_index=True, width="stretch")
-
-    st.subheader("Daten")
-    st.download_button("Antworten als CSV", STORE.csv(), file_name="antworten.csv", mime="text/csv")
+    st.download_button("Alle Antworten als CSV", STORE.csv(), file_name="antworten.csv", mime="text/csv")
     confirm = st.checkbox("Ja, alle Antworten zurücksetzen (im Google Sheet werden sie archiviert)")
     if st.button("Neu starten", type="primary", disabled=not confirm):
         STORE.reset()
         st.success("Zurückgesetzt.")
+
+
+@st.fragment(run_every="5s")
+def admin_stats(tables=True):
+    stt = STORE.stats()
+    r1_total = sum(x["relevant"] + x["irrelevant"] for x in stt["r1"])
+    r1_ok = sum(x["relevant"] if x["truth"] == "relevant" else x["irrelevant"] for x in stt["r1"])
+    errs = [abs(v - x["truth"]) for x in stt["r2"] for v in x["values"]]
+    signed = [v - x["truth"] for x in stt["r2"] for v in x["values"]]
+    done = [p for p in stt["people"] if p["r1_n"] == len(ROUND1)]
+    c = st.columns(5)
+    c[0].markdown(card(stt["participants"], "Teilnahmen"), unsafe_allow_html=True)
+    c[1].markdown(card(stt["answers"], "Antworten insgesamt"), unsafe_allow_html=True)
+    c[2].markdown(card(f"{pct(r1_ok, r1_total)} %" if r1_total else "–", "der Urteile in Runde 1 gleich wie das Fach"),
+                  unsafe_allow_html=True)
+    c[3].markdown(card(f"{fmt(sum(errs) / len(errs))} mm" if errs else "–", "Abweichung bei der Rissbreite im Schnitt",
+                       color=RED), unsafe_allow_html=True)
+    bias = sum(signed) / len(signed) if signed else 0
+    c[4].markdown(card(f"{fmt(abs(bias))} mm" if signed else "–",
+                       f"schätzt das Publikum im Mittel {'zu breit' if bias > 0 else 'zu schmal'} (systematischer Fehler)"
+                       if signed else "systematischer Fehler beim Schätzen"), unsafe_allow_html=True)
+
+    render_results(stt, True)
+
+    # Wie gut sind die einzelnen Personen?
+    section("Einzelne Personen · Wie viele von 9 gleich wie das Fach?",
+            (f"{len(done)} Personen haben Runde 1 ganz gespielt. Jeder Balken zeigt, wie viele Personen so viele Bilder "
+             "gleich beurteilt haben wie das Fach.") if done else "Noch niemand hat Runde 1 ganz gespielt.")
+    if done:
+        counts = [sum(1 for p in done if p["r1_ok"] == k) for k in range(len(ROUND1) + 1)]
+        fig = go.Figure(go.Bar(x=list(range(len(ROUND1) + 1)), y=counts, marker_color=NAVY,
+                               text=[str(v) if v else "" for v in counts], textposition="outside"))
+        fig.update_layout(height=360, margin=dict(l=60, r=20, t=30, b=60), plot_bgcolor="white",
+                          font=dict(family="Arial", size=16, color="#1F1F1F"), showlegend=False,
+                          xaxis=dict(title="Anzahl Bilder gleich wie das Fach", dtick=1, tickfont=dict(size=15)),
+                          yaxis=dict(title="Anzahl Personen", gridcolor="#E3E3E3", rangemode="tozero", dtick=1, tickfont=dict(size=15)))
+        st.plotly_chart(fig, theme=None, config={"displayModeBar": False, "staticPlot": True}, key="persons")
+
+    if not tables:
+        return
+    # Tabellen zum Nachschauen
+    section("Tabellen", "Alle Zahlen pro Bild.")
+    t1, t2 = st.columns(2)
+    with t1:
+        st.markdown("**Runde 1**")
+        st.dataframe([{"Bild": x["id"], "Fach": "relevant" if x["truth"] == "relevant" else "nicht relevant",
+                       "relevant": x["relevant"], "nicht relevant": x["irrelevant"],
+                       "gleich wie Fach": f'{pct(x["relevant"] if x["truth"] == "relevant" else x["irrelevant"], x["relevant"] + x["irrelevant"])} %'
+                       if x["relevant"] + x["irrelevant"] else "–"}
+                      for x in stt["r1"]], hide_index=True, width="stretch")
+    with t2:
+        st.markdown("**Runde 2**")
+        st.dataframe([{"Bild": x["id"], "Breite (mm)": x["truth"], "Schätzungen": len(x["values"]),
+                       "Mittelwert (mm)": fmt(sum(x["values"]) / len(x["values"])) if x["values"] else "–",
+                       "Abweichung Ø (mm)": fmt(sum(abs(v - x["truth"]) for v in x["values"]) / len(x["values"])) if x["values"] else "–"}
+                      for x in sorted(stt["r2"], key=lambda x: x["truth"])], hide_index=True, width="stretch")
 
 
 if VIEW == "screen":
