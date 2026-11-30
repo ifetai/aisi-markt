@@ -13,6 +13,7 @@ Neustart wieder geladen.
 import base64
 import io
 import random
+from statistics import median
 import re
 import threading
 import time
@@ -512,7 +513,7 @@ def screen_kpis(show):
     cards = [kpi(stt["participants"], "Personen haben mitgemacht"),
              kpi(r1n, "Risse beurteilt"),
              kpi(sum(len(x["values"]) for x in stt["r2"]), "Rissbreiten geschätzt"),
-             kpi(f"{fmt(sum(errs) / len(errs))} mm" if errs else "–", "liegen wir beim Schätzen im Schnitt daneben", RED)]
+             kpi(f"{fmt(median(errs))} mm" if errs else "–", "liegen wir beim Schätzen der Rissbreite im Schnitt daneben", RED)]
     if show:
         cards.insert(3, kpi(f"{pct(r1_ok, r1n)} %" if r1n else "–", "der Urteile gleich wie das Fach", GREEN))
     for c, html in zip(st.columns(len(cards)), cards):
@@ -541,6 +542,10 @@ def screen_round1(show):
         wrong = [x for x in judged if (x["p"] > 50) != (x["truth"] == "relevant") and x["p"] != 50]
         line = (f"Bei <b>{len(wrong)} von {len(judged)}</b> Bildern entscheidet die Mehrheit anders als das Fach."
                 if wrong else "Bei allen Bildern entscheidet die Mehrheit wie das Fach.")
+    elif hot["n"] < 3:
+        line = "Noch zu wenige Antworten für einen Vergleich."
+    elif hot["p"] in (0, 100):
+        line = "Bisher sind sich alle einig."
     else:
         line = f"Am uneinigsten sind wir bei <b>Bild {hot['nr']}</b> ({hot['p']} : {100 - hot['p']})."
     panel_title("Runde 1 · Ist der Riss relevant?", line)
@@ -576,54 +581,43 @@ def screen_round1(show):
 
 @st.fragment(run_every="4s")
 def screen_round2():
+    """Runde 2 fuers Publikum: wie weit wir danebenliegen und wie uneinig wir beim selben Riss sind."""
     stt = STORE.stats()
-    widths = sorted(x["truth"] for x in stt["r2"])
-    # Risse in drei gleich grosse Gruppen nach tatsaechlicher Breite
-    cuts = [widths[len(widths) // 3], widths[2 * len(widths) // 3]] if widths else [0, 0]
-    names = ["Feine Risse", "Mittlere Risse", "Breite Risse"]
-    lower = ["feine Risse", "mittlere", "breite"]
-
-    def group(w):
-        return 0 if w < cuts[0] else (1 if w < cuts[1] else 2)
-
-    ranges = [[w for w in widths if group(w) == g] for g in range(3)]
-    pairs = [[], [], []]
-    for x in stt["r2"]:
-        for v in x["values"]:
-            pairs[group(x["truth"])].append((x["truth"], v))
-    have = [g for g in range(3) if pairs[g]]
-    if not have:
-        panel_title("Runde 2 · Wie breit ist der Riss?", "Noch keine Schätzungen.")
+    errs = sorted(abs(v - x["truth"]) for x in stt["r2"] for v in x["values"])
+    rows = [x for x in stt["r2"] if x["values"]]
+    if not errs or not rows:
+        panel_title("Runde 2 · Wie breit ist der Riss?", "Noch zu wenige Schätzungen.")
         return
-    true_m = {g: sum(t for t, _ in pairs[g]) / len(pairs[g]) for g in have}
-    est_m = {g: sum(v for _, v in pairs[g]) / len(pairs[g]) for g in have}
-    parts = []
-    for g in have:
-        d = est_m[g] - true_m[g]
-        word = "ziemlich genau" if abs(d) < 0.3 else ("zu breit" if d > 0 else "zu schmal")
-        parts.append(f"{lower[g]} <b>{word}</b>")
-    panel_title("Runde 2 · Wie breit ist der Riss?", "Wir schätzen " + ", ".join(parts) + ".")
-    labels = [f"{names[g]}<br>{fmt(min(ranges[g]))} bis {fmt(max(ranges[g]))} mm" for g in have]
+    # die Risse mit den meisten Schaetzungen, sortiert nach tatsaechlicher Breite
+    rows = sorted(sorted(rows, key=lambda x: -len(x["values"]))[:6], key=lambda x: x["truth"])
+    widest = max(rows, key=lambda x: max(x["values"]) - min(x["values"]))
+    line = f"Im Schnitt liegen wir <b>{fmt(median(errs))} mm</b> daneben."
+    if len(widest["values"]) >= 2 and max(widest["values"]) - min(widest["values"]) >= 0.3:
+        line += (f" Beim Riss mit {fmt(widest['truth'])} mm reichen die Schätzungen von "
+                 f"<b>{fmt(min(widest['values']))} bis {fmt(max(widest['values']))} mm</b>.")
+    panel_title("Runde 2 · Wie breit ist der Riss?", line)
+    labels = [f"Riss mit {fmt(x['truth'])} mm<br><span style='font-size:15px'>{len(x['values'])} "
+              f"{'Schätzung' if len(x['values']) == 1 else 'Schätzungen'}</span>" for x in rows]
+    lo = [min(x["values"]) for x in rows]
+    hi = [max(x["values"]) for x in rows]
     fig = go.Figure()
-    fig.add_trace(go.Bar(name="Tatsächliche Breite", x=labels, y=[true_m[g] for g in have], marker_color=RED,
-                         text=[f"{fmt(true_m[g])} mm" for g in have], textposition="outside"))
-    fig.add_trace(go.Bar(name="Schätzung Publikum", x=labels, y=[est_m[g] for g in have], marker_color=NAVY,
-                         text=[f"{fmt(est_m[g])} mm" for g in have], textposition="outside"))
-    top = max(list(true_m.values()) + list(est_m.values()))
+    fig.add_trace(go.Bar(orientation="h", y=labels, base=lo, x=[max(h - l, 0.06) for l, h in zip(lo, hi)],
+                         marker_color="#9AA5BD", width=0.5, name="Spanne der Schätzungen (kleinste bis grösste)",
+                         hoverinfo="skip"))
+    fig.add_trace(go.Scatter(y=labels, x=[x["truth"] for x in rows], mode="markers", name="Tatsächliche Breite (gemessen)",
+                             marker=dict(symbol="line-ns", size=46, color=RED, line=dict(color=RED, width=6))))
+    fig.add_trace(go.Scatter(y=labels, x=[max(h, x["truth"]) + 0.15 for h, x in zip(hi, rows)], mode="text", showlegend=False, hoverinfo="skip",
+                             text=[f"{fmt(l)} bis {fmt(h)} mm" if h - l >= 0.05 else f"{fmt(l)} mm" for l, h in zip(lo, hi)], textposition="middle right",
+                             textfont=dict(size=18, color="#1F1F1F")))
     fig.update_layout(
-        barmode="group", bargap=0.3, bargroupgap=0.08, height=540, margin=dict(l=60, r=10, t=50, b=80),
-        plot_bgcolor="white", font=dict(family="Arial", size=20, color="#1F1F1F"),
-        legend=dict(orientation="h", x=0, y=1.12, font=dict(size=20)),
-        xaxis=dict(tickfont=dict(size=19)),
-        yaxis=dict(title=dict(text="Rissbreite in mm (Durchschnitt)", font=dict(size=18)), range=[0, top * 1.22 + 0.2],
-                   gridcolor="#E3E3E3", tickfont=dict(size=17)),
-        uniformtext=dict(minsize=18, mode="show"),
+        height=560, margin=dict(l=190, r=10, t=50, b=50), plot_bgcolor="white", bargap=0.35,
+        font=dict(family="Arial", size=18, color="#1F1F1F"),
+        legend=dict(orientation="h", x=0, y=1.1, font=dict(size=18)),
+        xaxis=dict(range=[0, MAX_MM + 1.6], dtick=1, gridcolor="#E3E3E3", zeroline=False,
+                   title=dict(text="Rissbreite in mm", font=dict(size=18)), tickfont=dict(size=17)),
+        yaxis=dict(tickfont=dict(size=18), autorange="reversed", automargin=True),
     )
-    st.plotly_chart(fig, theme=None, config={"displayModeBar": False, "staticPlot": True}, key="r2groups")
-    n = sum(len(p) for p in pairs)
-    st.markdown(f'<p style="font-size:15px;color:#555;margin:-8px 0 0">Durchschnitt aus {n} Schätzungen. '
-                f'Die {len(widths)} Risse sind nach ihrer tatsächlichen Breite in drei gleich grosse Gruppen eingeteilt.</p>',
-                unsafe_allow_html=True)
+    st.plotly_chart(fig, theme=None, config={"displayModeBar": False, "staticPlot": True}, key="r2spread")
 
 
 def card(value, label, color=NAVY):
