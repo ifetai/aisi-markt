@@ -24,6 +24,7 @@ from pathlib import Path
 import plotly.graph_objects as go
 import segno
 import streamlit as st
+import streamlit.components.v1 as components
 from PIL import Image
 
 ROOT = Path(__file__).parent
@@ -57,6 +58,9 @@ def load_images():
 
     def prepared(path, max_side=1000, ratio=None):
         im = Image.open(path).convert("RGB")
+        box = im.convert("L").point(lambda v: 255 if v < 240 else 0).getbbox()
+        if box:  # weisse Raender im Originalbild abschneiden
+            im = im.crop(box)
         if ratio:  # mittig auf einheitliches Seitenverhaeltnis zuschneiden (Raster am Bildschirm)
             w, h = im.size
             if w / h > ratio:
@@ -269,13 +273,19 @@ def data_uri(iid):
     return "data:image/jpeg;base64," + base64.b64encode(IMAGES[iid]["data"]).decode()
 
 
-def show_image(iid, key):
-    """Bild mit Schalter zum Vergroessern: vergroessert in einem Kasten, den man mit dem Finger verschiebt."""
+def show_image(iid, key, zoom_height=440):
+    """Bild mit Schalter zum Vergroessern. Vergroessert: Bild fuellt die Hoehe, startet in der Mitte,
+    seitlich mit dem Finger verschiebbar. Laeuft in einem eigenen Rahmen, damit kein Streamlit-Stil stoert."""
     if st.session_state.get(key):
-        st.markdown(f'<div style="overflow:auto;border:2px solid {NAVY};border-radius:4px;-webkit-overflow-scrolling:touch;'
-                    f'text-align:left"><div style="width:260%;line-height:0"><img src="{data_uri(iid)}" alt="Riss vergrössert" '
-                    f'style="width:100%;max-width:none;height:auto;display:block;margin:0"></div></div>'
-                    f'<p style="font-size:13px;color:#555;margin:4px 0 0">Mit dem Finger verschieben</p>', unsafe_allow_html=True)
+        components.html(
+            f'<body style="margin:0"><div id="z" style="overflow-x:auto;overflow-y:hidden;height:{zoom_height}px;'
+            f'border:2px solid {NAVY};border-radius:4px;box-sizing:border-box;-webkit-overflow-scrolling:touch">'
+            f'<img id="i" src="{data_uri(iid)}" alt="Riss vergrössert" style="height:100%;width:auto;max-width:none;display:block"></div>'
+            f'<p style="font:13px Arial,sans-serif;color:#555;margin:4px 0 0">Mit dem Finger seitlich verschieben</p>'
+            '<script>const z=document.getElementById("z"),i=document.getElementById("i");'
+            'function c(){z.scrollLeft=Math.max(0,(i.offsetWidth-z.clientWidth)/2);}'
+            'if(i.complete){c();}else{i.onload=c;}</script></body>',
+            height=zoom_height + 26)
     else:
         st.image(IMAGES[iid]["data"], width="stretch")
     st.toggle("Bild vergrössern", key=key)
@@ -370,20 +380,34 @@ def play():
         f = s.r1[-1]
         item = next(x for x in STORE.stats()["r1"] if x["id"] == f["id"])
         n = item["relevant"] + item["irrelevant"]
+        pr = pct(item["relevant"], n)
         progress(s.i, len(s.round1))
         same = f["value"] == f["truth"]
-        sym, sym_col, msg = ("✓", GREEN, "Richtig! Gleich wie das Fach.") if same else ("✗", RED, "Daneben. Das Fach sieht es anders.")
-        st.markdown(f'<div style="display:flex;align-items:center;gap:14px;margin:4px 0 10px">'
-                    f'<div style="width:64px;height:64px;flex-shrink:0;border-radius:50%;background:{sym_col};color:#fff;'
-                    f'font-size:42px;font-weight:700;display:flex;align-items:center;justify-content:center;line-height:1">{sym}</div>'
-                    f'<p style="font-size:22px;font-weight:700;margin:0;color:{sym_col}">{msg}</p></div>', unsafe_allow_html=True)
+        tag = lambda v: (f'<span class="tag" style="background:{COL_REL if v == "relevant" else COL_NREL}">'
+                         f'{label[v]}</span>')
+        # 1. Ergebnis auf einen Blick
+        if same:
+            sym, col, bg, head, line = "✓", GREEN, "#E6F4EC", "Richtig!", f"Du und das Fach sagen beide: {label[f['truth']]}."
+        else:
+            sym, col, bg, head, line = "✗", RED, "#FDE8E8", "Daneben.", f"Das Fach sagt: {label[f['truth']]}."
+        st.markdown(f'<div style="background:{bg};border-radius:8px;padding:14px 16px;display:flex;align-items:center;gap:14px;margin:4px 0 12px">'
+                    f'<div style="width:56px;height:56px;flex-shrink:0;border-radius:50%;background:{col};color:#fff;font-size:36px;'
+                    f'font-weight:700;display:flex;align-items:center;justify-content:center;line-height:1">{sym}</div>'
+                    f'<div><p style="margin:0;font-size:24px;font-weight:700;color:{col};line-height:1.1">{head}</p>'
+                    f'<p style="margin:4px 0 0;font-size:16px;color:#1F1F1F">{line}</p></div></div>', unsafe_allow_html=True)
+        # 2. Das Bild
         st.image(IMAGES[f["id"]]["data"], width="stretch")
-        tag = lambda v: f'<span class="tag" style="background:{COL_REL if v == "relevant" else COL_NREL}">{label[v]}</span>'
-        st.markdown(f'<div class="card"><p style="margin:0 0 8px">Du: {tag(f["value"])}</p>'
-                    f'<p style="margin:0">Das Fach: {tag(f["truth"])}</p></div>', unsafe_allow_html=True)
-        st.markdown(f'<div class="card"><p style="margin:0 0 8px"><b>Das Publikum bisher</b> '
-                    f'<span style="color:#555">({n} {"Antwort" if n == 1 else "Antworten"})</span></p>'
-                    f'{split_bar(pct(item["relevant"], n))}</div>', unsafe_allow_html=True)
+        # 3. Vergleich in einer Tabelle: Du, Fach, Publikum
+        crowd = (f'<div style="display:flex;height:22px;border-radius:4px;overflow:hidden">'
+                 f'<div style="width:{pr}%;background:{COL_REL}"></div><div style="width:{100 - pr}%;background:{COL_NREL}"></div></div>'
+                 f'<p style="margin:4px 0 0;font-size:14px;line-height:1.4"><b style="color:{RED_D}">{pr} %</b> relevant<br>'
+                 f'<b style="color:#00762E">{100 - pr} %</b> nicht relevant<br>'
+                 f'<span style="color:#555">{n} {"Antwort" if n == 1 else "Antworten"}</span></p>')
+        row = lambda k, v, last=False: (f'<div style="display:grid;grid-template-columns:92px 1fr;align-items:center;gap:10px;'
+                                        f'padding:10px 0;{"" if last else "border-bottom:1px solid #DDD;"}">'
+                                        f'<span style="font-weight:700;font-size:16px">{k}</span><div>{v}</div></div>')
+        st.markdown(f'<div class="card" style="padding:4px 16px">{row("Du", tag(f["value"]))}{row("Das Fach", tag(f["truth"]))}'
+                    f'{row("Publikum", crowd, last=True)}</div>', unsafe_allow_html=True)
         st.button("Nächstes Bild" if s.i + 1 < len(s.round1) else "Auswertung", type="primary",
                   width="stretch", on_click=next_r1)
 
