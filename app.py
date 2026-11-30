@@ -10,6 +10,7 @@ Ist Google Sheets in den Secrets eingerichtet, werden sie zusaetzlich dort gesic
 Neustart wieder geladen.
 """
 
+import base64
 import io
 import random
 import re
@@ -28,7 +29,8 @@ from PIL import Image
 ROOT = Path(__file__).parent
 CONTENT = ROOT / "content"
 ROUND2_PER_PERSON = 5
-RED, RED_D, NAVY, AMBER, GREY, GREEN = "#EB0000", "#C00000", "#1A2B4C", "#F0A800", "#F2F2F2", "#1E7B34"
+RED, RED_D, NAVY, AMBER, GREY, GREEN = "#EB0000", "#C00000", "#1A2B4C", "#F0A800", "#F2F2F2", "#00973B"
+COL_REL, COL_NREL = RED, GREEN  # relevant = SBB-Rot, nicht relevant = SBB-Gruen
 
 VIEW = st.query_params.get("view", "play")
 st.set_page_config(page_title="Erkennst du, was ein Defekt ist?", page_icon="🔎",
@@ -219,13 +221,13 @@ def pct(a, n):
 
 
 def split_bar(p, height=30, font=14):
-    """Balken relevant (rot) gegen nicht relevant (blau), als ein HTML-Block ohne Einrueckung."""
+    """Balken relevant (rot) gegen nicht relevant (gruen), als ein HTML-Block ohne Einrueckung."""
     left = f"{p}% relevant" if p >= 22 else (f"{p}%" if p >= 12 else "")
     right = f"{100 - p}% nicht" if 100 - p >= 22 else (f"{100 - p}%" if 100 - p >= 12 else "")
     return (f'<div style="display:flex;height:{height}px;border-radius:4px;overflow:hidden;font-size:{font}px;'
             f'font-weight:700;color:#fff;font-family:Arial,sans-serif">'
-            f'<div style="width:{p}%;background:{RED_D};display:flex;align-items:center;padding:0 {8 if p else 0}px;white-space:nowrap;overflow:hidden">{left}</div>'
-            f'<div style="width:{100 - p}%;background:{NAVY};display:flex;align-items:center;padding:0 {8 if p < 100 else 0}px;white-space:nowrap;overflow:hidden">{right}</div></div>')
+            f'<div style="width:{p}%;background:{COL_REL};display:flex;align-items:center;padding:0 {8 if p else 0}px;white-space:nowrap;overflow:hidden">{left}</div>'
+            f'<div style="width:{100 - p}%;background:{COL_NREL};display:flex;align-items:center;padding:0 {8 if p < 100 else 0}px;white-space:nowrap;overflow:hidden">{right}</div></div>')
 
 
 def join_url():
@@ -262,12 +264,36 @@ html, body, [class*="css"] {font-family: Arial, Helvetica, sans-serif;}
 st.markdown(BASE_CSS, unsafe_allow_html=True)
 
 
+@st.cache_data
+def data_uri(iid):
+    return "data:image/jpeg;base64," + base64.b64encode(IMAGES[iid]["data"]).decode()
+
+
+def show_image(iid, key):
+    """Bild mit Schalter zum Vergroessern: vergroessert in einem Kasten, den man mit dem Finger verschiebt."""
+    if st.session_state.get(key):
+        st.markdown(f'<div style="overflow:auto;border:2px solid {NAVY};border-radius:4px;-webkit-overflow-scrolling:touch;'
+                    f'text-align:left"><div style="width:260%;line-height:0"><img src="{data_uri(iid)}" alt="Riss vergrössert" '
+                    f'style="width:100%;max-width:none;height:auto;display:block;margin:0"></div></div>'
+                    f'<p style="font-size:13px;color:#555;margin:4px 0 0">Mit dem Finger verschieben</p>', unsafe_allow_html=True)
+    else:
+        st.image(IMAGES[iid]["data"], width="stretch")
+    st.toggle("Bild vergrössern", key=key)
+
+
+def random_start():
+    """Zufaelliger Startwert fuer den Regler, damit kein fester Wert als Anker wirkt."""
+    return round(random.uniform(0.3, MAX_MM - 0.3), 1)
+
+
 # =====================================================================
 # Handy
 # =====================================================================
 def play():
     st.markdown('<style>.block-container{padding-top:1rem;max-width:560px;}'
-                'div.stButton > button{min-height:56px;font-size:19px;font-weight:700;}</style>',
+                'div.stButton > button{min-height:56px;font-size:19px;font-weight:700;}'
+                f'[class*="st-key-no_"] button{{background:{GREEN} !important;border-color:{GREEN} !important;color:#fff !important;}}'
+                f'[class*="st-key-yes_"] button{{background:{RED} !important;border-color:{RED} !important;color:#fff !important;}}</style>',
                 unsafe_allow_html=True)
     s = st.session_state
     s.setdefault("phase", "start")
@@ -286,7 +312,7 @@ def play():
         random.shuffle(picks)
         r1 = ROUND1[:]
         random.shuffle(r1)
-        go_to("r1intro", pid=str(uuid.uuid4()), round1=r1, round2=picks, i=0, r1=[], r2=[], moved=False)
+        go_to("r1intro", pid=str(uuid.uuid4()), round1=r1, round2=picks, i=0, r1=[], r2=[])
 
     def answer_r1(value):
         iid = s.round1[s.i]
@@ -307,12 +333,8 @@ def play():
 
     def next_r2():
         s.i += 1
-        s.moved = False
-        s.slider = float(MAX_MM) / 2
+        s.slider = random_start()
         s.phase = "r2q" if s.i < len(s.round2) else "end"
-
-    def mark_moved():
-        s.moved = True
 
     def progress(i, n):
         st.caption(f"Bild {i + 1} von {n}")
@@ -339,24 +361,26 @@ def play():
         iid = s.round1[s.i]
         progress(s.i, len(s.round1))
         st.subheader("Ist dieser Riss relevant?")
-        st.image(IMAGES[iid]["data"], width="stretch")
+        show_image(iid, f"zoom1_{s.i}")
         c1, c2 = st.columns(2)
-        c1.button("Relevant", type="primary", width="stretch", on_click=answer_r1, args=("relevant",), key=f"y{s.i}")
-        c2.button("Nicht relevant", width="stretch", on_click=answer_r1, args=("irrelevant",), key=f"n{s.i}")
+        c1.button("Relevant", width="stretch", on_click=answer_r1, args=("relevant",), key=f"yes_{s.i}")
+        c2.button("Nicht relevant", width="stretch", on_click=answer_r1, args=("irrelevant",), key=f"no_{s.i}")
 
     elif ph == "r1fb":
         f = s.r1[-1]
         item = next(x for x in STORE.stats()["r1"] if x["id"] == f["id"])
         n = item["relevant"] + item["irrelevant"]
         progress(s.i, len(s.round1))
-        st.image(IMAGES[f["id"]]["data"], width="stretch")
         same = f["value"] == f["truth"]
-        color = RED_D if f["truth"] == "relevant" else NAVY
-        st.markdown(f'<div class="card"><p style="font-size:20px;font-weight:700;margin:0 0 8px">'
-                    f'{"Gleich wie das Fach." if same else "Das Fach sieht es anders."}</p>'
-                    f'<p style="margin:0 0 6px">Du: <b>{label[f["value"]]}</b></p>'
-                    f'<p style="margin:0">Das Fach: <span class="tag" style="background:{color}">{label[f["truth"]]}</span></p></div>',
-                    unsafe_allow_html=True)
+        sym, sym_col, msg = ("✓", GREEN, "Richtig! Gleich wie das Fach.") if same else ("✗", RED, "Daneben. Das Fach sieht es anders.")
+        st.markdown(f'<div style="display:flex;align-items:center;gap:14px;margin:4px 0 10px">'
+                    f'<div style="width:64px;height:64px;flex-shrink:0;border-radius:50%;background:{sym_col};color:#fff;'
+                    f'font-size:42px;font-weight:700;display:flex;align-items:center;justify-content:center;line-height:1">{sym}</div>'
+                    f'<p style="font-size:22px;font-weight:700;margin:0;color:{sym_col}">{msg}</p></div>', unsafe_allow_html=True)
+        st.image(IMAGES[f["id"]]["data"], width="stretch")
+        tag = lambda v: f'<span class="tag" style="background:{COL_REL if v == "relevant" else COL_NREL}">{label[v]}</span>'
+        st.markdown(f'<div class="card"><p style="margin:0 0 8px">Du: {tag(f["value"])}</p>'
+                    f'<p style="margin:0">Das Fach: {tag(f["truth"])}</p></div>', unsafe_allow_html=True)
         st.markdown(f'<div class="card"><p style="margin:0 0 8px"><b>Das Publikum bisher</b> '
                     f'<span style="color:#555">({n} {"Antwort" if n == 1 else "Antworten"})</span></p>'
                     f'{split_bar(pct(item["relevant"], n))}</div>', unsafe_allow_html=True)
@@ -372,7 +396,7 @@ def play():
                     '<p style="margin:0">Ein wichtiges Kriterium ist die <b>Rissbreite</b>. '
                     'Aber wie gut lässt sie sich von Auge schätzen?</p></div>', unsafe_allow_html=True)
         st.button("Runde 2 starten", type="primary", width="stretch", on_click=go_to, args=("r2q",),
-                  kwargs={"i": 0, "moved": False, "slider": float(MAX_MM) / 2})
+                  kwargs={"i": 0, "slider": random_start()})
 
     elif ph == "r2q":
         iid = s.round2[s.i]
@@ -380,12 +404,12 @@ def play():
             st.markdown('<p class="kicker">Runde 2 von 2</p>', unsafe_allow_html=True)
         progress(s.i, len(s.round2))
         st.subheader("Wie breit ist dieser Riss?")
-        st.image(IMAGES[iid]["data"], width="stretch")
-        val = s.get("slider", MAX_MM / 2)
+        show_image(iid, f"zoom2_{s.i}")
+        val = s.get("slider", random_start())
         st.markdown(f'<p style="font-size:46px;font-weight:700;color:#1A2B4C;text-align:center;margin:0">{fmt(val)} <span style="font-size:22px">mm</span></p>',
                     unsafe_allow_html=True)
         st.slider("Schiebe den Regler auf deine Schätzung (mm)", 0.0, float(MAX_MM), step=0.1,
-                  key="slider", format="%.1f", on_change=mark_moved)
+                  key="slider", format="%.1f")
         st.button("Schätzung abgeben", type="primary", width="stretch",
                   on_click=answer_r2, key=f"ok{s.i}")
 
@@ -438,8 +462,8 @@ def screen():
     results()
 
 
-def card(value, label):
-    return (f'<div class="card" style="padding:20px 22px"><p style="font-size:52px;font-weight:700;color:{NAVY};'
+def card(value, label, color=NAVY):
+    return (f'<div class="card" style="padding:20px 22px;height:100%"><p style="font-size:52px;font-weight:700;color:{color};'
             f'margin:0;line-height:1">{value}</p><p style="font-size:19px;margin:6px 0 0">{label}</p></div>')
 
 
@@ -448,10 +472,13 @@ def kpis():
     stt = STORE.stats()
     r1n = sum(x["relevant"] + x["irrelevant"] for x in stt["r1"])
     r2n = sum(len(x["values"]) for x in stt["r2"])
-    c = st.columns(3)
+    errs = [abs(v - x["truth"]) for x in stt["r2"] for v in x["values"]]
+    c = st.columns(4)
     c[0].markdown(card(stt["participants"], "Personen haben mitgemacht"), unsafe_allow_html=True)
     c[1].markdown(card(r1n, "Risse beurteilt (Runde 1)"), unsafe_allow_html=True)
     c[2].markdown(card(r2n, "Rissbreiten geschätzt (Runde 2)"), unsafe_allow_html=True)
+    c[3].markdown(card(f"{fmt(sum(errs) / len(errs))} mm" if errs else "–",
+                       "liegen wir beim Schätzen der Rissbreite im Schnitt daneben", color=RED), unsafe_allow_html=True)
 
 
 def section(title, sub):
@@ -493,31 +520,31 @@ def results():
     section("Runde 1 · Ist der Riss relevant?", sub)
     legend = ("Balken = Anteil der Antworten des Publikums. Etikett oben = Urteil des Fachs." if reveal else
               "Balken = Anteil der Antworten des Publikums. Wie das Fach entschieden hat, siehst du auf deinem Handy, nachdem du geantwortet hast.")
-    st.markdown(f'<p style="font-size:16px;margin:0 0 8px"><span class="tag" style="background:{RED_D}">relevant</span> '
-                f'<span class="tag" style="background:{NAVY}">nicht relevant</span> &nbsp;{legend}</p>', unsafe_allow_html=True)
+    st.markdown(f'<p style="font-size:16px;margin:0 0 8px"><span class="tag" style="background:{COL_REL}">relevant</span> '
+                f'<span class="tag" style="background:{COL_NREL}">nicht relevant</span> &nbsp;{legend}</p>', unsafe_allow_html=True)
     cols = st.columns(len(items)) if items else []
     for c, x in zip(cols, items):
         with c:
             st.image(IMAGES[x["id"]]["thumb"], width="stretch")
             if reveal:
                 fach = "relevant" if x["truth"] == "relevant" else "nicht relevant"
-                color = RED_D if x["truth"] == "relevant" else NAVY
+                color = COL_REL if x["truth"] == "relevant" else COL_NREL
                 top = f'<span class="tag" style="background:{color};font-size:12px">Fach: {fach}</span>'
             else:
                 top = f'<span class="tag" style="background:#555;font-size:12px">Bild {x["nr"]}</span>'
             verdict = ""
             if x["n"]:
                 bar = (f'<div style="display:flex;height:16px;border-radius:3px;overflow:hidden;margin:6px 0 4px">'
-                       f'<div style="width:{x["p"]}%;background:{RED_D}"></div><div style="width:{100 - x["p"]}%;background:{NAVY}"></div></div>'
+                       f'<div style="width:{x["p"]}%;background:{COL_REL}"></div><div style="width:{100 - x["p"]}%;background:{COL_NREL}"></div></div>'
                        f'<p style="margin:0;font-size:14px;line-height:1.35"><b style="color:{RED_D}">{x["p"]} %</b> relevant<br>'
-                       f'<b style="color:{NAVY}">{100 - x["p"]} %</b> nicht relevant</p>')
+                       f'<b style="color:#00762E">{100 - x["p"]} %</b> nicht relevant</p>')
                 if reveal:
                     if x["majority"] is None:
                         verdict = '<p style="margin:4px 0 0;font-size:14px;font-weight:700;color:#8A6200">Unentschieden</p>'
                     elif x["majority"] == x["truth"]:
                         verdict = f'<p style="margin:4px 0 0;font-size:14px;font-weight:700;color:{GREEN}">✓ Mehrheit wie Fach</p>'
                     else:
-                        verdict = f'<p style="margin:4px 0 0;font-size:14px;font-weight:700;color:{RED_D}">✗ Mehrheit anders als Fach</p>'
+                        verdict = f'<p style="margin:4px 0 0;font-size:14px;font-weight:700;color:{RED}">✗ Mehrheit anders als Fach</p>'
             else:
                 bar = '<p style="margin:6px 0 0;font-size:14px;color:#555">noch keine Antworten</p>'
             hot = (f'<p style="margin:4px 0 0"><span class="tag" style="background:{AMBER};color:#1F1F1F;font-size:12px">'
@@ -525,53 +552,44 @@ def results():
             st.markdown(f'<div style="margin-top:-6px">{top}{bar}{verdict}<p style="margin:2px 0 0;font-size:13px;color:#555">'
                         f'{x["n"]} {"Antwort" if x["n"] == 1 else "Antworten"}</p>{hot}</div>', unsafe_allow_html=True)
 
-    # ---------- Runde 2 ----------
-    by_id = {x["id"]: x for x in stt["r2"]}
-    r2 = sorted(stt["r2"], key=lambda x: x["truth"]) if reveal else [by_id[i] for i in mixed(list(by_id))]
+    # ---------- Runde 2 (tatsaechliche Breite immer sichtbar) ----------
+    r2 = sorted(stt["r2"], key=lambda x: x["truth"])
     n_est = sum(len(x["values"]) for x in r2)
-    errs = [abs(v - x["truth"]) for x in r2 for v in x["values"]]
-    if not n_est:
-        sub = "Noch keine Schätzungen."
-    elif reveal:
-        sub = (f"Im Schnitt liegen die Schätzungen <b>{fmt(sum(errs) / len(errs))} mm</b> neben der tatsächlichen Breite "
-               f"({n_est} Schätzungen). Jede Spalte ist ein Riss: Rot ist die tatsächliche Breite, "
-               "die blauen Punkte sind die Schätzungen, der orange Strich ist ihr Mittelwert.")
-    else:
-        sub = (f"So unterschiedlich schätzen wir ({n_est} Schätzungen). Jede Spalte ist ein Riss: Die blauen Punkte sind die "
-               "Schätzungen, der orange Strich ist ihr Mittelwert. Je weiter die Punkte auseinanderliegen, desto uneiniger sind wir. "
-               "Die tatsächliche Breite siehst du auf deinem Handy, nachdem du geschätzt hast.")
+    sub = ("Noch keine Schätzungen." if not n_est else
+           f"Jede Spalte ist ein Riss, sortiert nach seiner tatsächlichen Breite ({n_est} Schätzungen). "
+           "Die Legende zeigt, welches Zeichen was bedeutet. Je weiter Schätzungen und tatsächliche Breite auseinanderliegen, "
+           "desto schwieriger ist es, die Breite von Auge zu beurteilen.")
     section("Runde 2 · Wie breit ist der Riss?", sub)
     if not r2:
         return
     xs = list(range(1, len(r2) + 1))
-    labels = [f"Riss {i}<br>{fmt(x['truth'])} mm" if reveal else f"Riss {i}" for i, x in zip(xs, r2)]
+    labels = [f"Riss {i}<br>{fmt(x['truth'])} mm" for i, x in zip(xs, r2)]
     fig = go.Figure()
-    if reveal:  # Abstand zwischen Mittelwert und Wahrheit als graue Linie
-        for i, x in zip(xs, r2):
-            if x["values"]:
-                m = sum(x["values"]) / len(x["values"])
-                fig.add_trace(go.Scatter(x=[i, i], y=[x["truth"], m], mode="lines", line=dict(color="#B0B0B0", width=3),
-                                         showlegend=False, hoverinfo="skip"))
+    # Abstand zwischen Mittelwert und Wahrheit als graue Linie
+    for i, x in zip(xs, r2):
+        if x["values"]:
+            m = sum(x["values"]) / len(x["values"])
+            fig.add_trace(go.Scatter(x=[i, i], y=[x["truth"], m], mode="lines", line=dict(color="#B0B0B0", width=3),
+                                     showlegend=False, hoverinfo="skip"))
     rng = random.Random(7)
     fig.add_trace(go.Scatter(x=[i + rng.uniform(-0.18, 0.18) for i, x in zip(xs, r2) for _ in x["values"]],
                              y=[v for x in r2 for v in x["values"]], mode="markers", name="Schätzung einer Person",
-                             marker=dict(color=NAVY, opacity=0.65, size=10)))
+                             marker=dict(color=NAVY, opacity=0.3, size=10)))
     fig.add_trace(go.Scatter(x=[i for i, x in zip(xs, r2) if x["values"]],
                              y=[sum(x["values"]) / len(x["values"]) for x in r2 if x["values"]],
                              mode="markers", name="Mittelwert Publikum",
                              marker=dict(color=AMBER, symbol="line-ew", size=34, line=dict(color=AMBER, width=5))))
-    if reveal:
-        fig.add_trace(go.Scatter(x=xs, y=[x["truth"] for x in r2], mode="markers", name="Tatsächliche Rissbreite",
-                                 marker=dict(color=RED, symbol="diamond", size=15, line=dict(color="white", width=1.5))))
+    fig.add_trace(go.Scatter(x=xs, y=[x["truth"] for x in r2], mode="markers", name="Tatsächliche Rissbreite",
+                             marker=dict(color=RED, symbol="diamond", size=15, line=dict(color="white", width=1.5))))
     fig.update_layout(
         height=520, margin=dict(l=70, r=20, t=50, b=90), plot_bgcolor="white",
         font=dict(family="Arial", size=16, color="#1F1F1F"),
         legend=dict(orientation="h", x=0, y=1.1, font=dict(size=17)),
         xaxis=dict(tickmode="array", tickvals=xs, ticktext=labels, range=[0.4, len(r2) + 0.6],
-                   title=dict(text="Die Risse, sortiert nach tatsächlicher Breite" if reveal else "Die Risse", font=dict(size=17)),
+                   title=dict(text="Die Risse, sortiert nach tatsächlicher Breite", font=dict(size=17)),
                    showgrid=False, tickfont=dict(size=14, color="#1F1F1F")),
         yaxis=dict(range=[0, MAX_MM + 0.2], dtick=1, gridcolor="#E3E3E3", zeroline=False,
-                   title=dict(text="Geschätzte Rissbreite in mm" if not reveal else "Rissbreite in mm", font=dict(size=17)),
+                   title=dict(text="Rissbreite in mm", font=dict(size=17)),
                    tickfont=dict(size=15, color="#1F1F1F")),
     )
     st.plotly_chart(fig, theme=None, config={"displayModeBar": False, "staticPlot": True}, key="r2chart")
@@ -598,9 +616,9 @@ def admin():
     def set_reveal():
         STORE.reveal = st.session_state.reveal_toggle
 
-    st.toggle("Auflösung auf dem Grossbildschirm zeigen (Urteil des Fachs und tatsächliche Rissbreiten)",
+    st.toggle("Urteil des Fachs in Runde 1 auf dem Grossbildschirm zeigen",
               value=getattr(STORE, "reveal", False), key="reveal_toggle", on_change=set_reveal)
-    st.caption("Standard ist aus: Der Bildschirm zeigt nur, wie das Publikum geurteilt hat, damit niemand die Lösungen abschaut.")
+    st.caption("Standard ist aus, damit niemand die Lösungen abschaut. Die tatsächlichen Rissbreiten in Runde 2 sind immer sichtbar.")
 
     st.subheader("Runde 1 · Relevant oder nicht?")
     st.dataframe([{"Bild": x["id"], "Fach": x["truth"], "relevant": x["relevant"], "nicht relevant": x["irrelevant"],
