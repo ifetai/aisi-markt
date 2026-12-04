@@ -194,6 +194,12 @@ class Store:
         return {"participants": len(people), "answers": len(answers), "r1": list(r1.values()), "r2": list(r2.values()),
                 "people": list(per.values())}
 
+    def recent_r2(self, n):
+        """Die letzten n Schaetzungen aus Runde 2, als Liste von (Bild, Wert)."""
+        with self.lock:
+            out = [(a["id"], a["value"]) for a in reversed(self.answers) if IMAGES[a["id"]]["round"] == 2][:n]
+        return out
+
     def csv(self):
         with self.lock:
             answers = list(self.answers)
@@ -222,7 +228,7 @@ def get_store(version):
 
 
 # Version erhoehen, wenn sich die Klasse Store aendert: dann wird der Speicher neu angelegt
-STORE = get_store(2)
+STORE = get_store(3)
 
 
 # ---------- Hilfsfunktionen ----------
@@ -458,7 +464,9 @@ def play():
         st.markdown(f'<div class="card"><p style="margin:0">Rissbreite</p><p style="font-size:40px;font-weight:700;color:#1A2B4C;line-height:1.05;margin:0">{fmt(f["truth"])} mm</p>'
                     f'<p style="margin:8px 0 4px">Deine Schätzung: <b>{fmt(f["value"])} mm</b> {how}</p>'
                     f'<p style="margin:0;color:#555;font-size:15px">Publikum im Schnitt: {fmt(mean)} mm '
-                    f'({len(vals)} {"Schätzung" if len(vals) == 1 else "Schätzungen"})</p></div>', unsafe_allow_html=True)
+                    f'({len(vals)} {"Schätzung" if len(vals) == 1 else "Schätzungen"})</p>'
+                    f'<p style="margin:6px 0 0;font-size:15px">Auf dem Grossbildschirm ist das <b>Riss {ROUND2.index(f["id"]) + 1}</b>.</p>'
+                    f'</div>', unsafe_allow_html=True)
         st.button("Nächster Riss" if s.i + 1 < len(s.round2) else "Meine Bilanz", type="primary",
                   width="stretch", on_click=next_r2)
 
@@ -481,7 +489,9 @@ def play():
 def screen():
     """Grossbildschirm fuer 1920 x 1080: alles auf einer Seite ohne Scrollen, links Runde 1, rechts Runde 2."""
     st.markdown('<style>.block-container{padding:0.9rem 1.6rem 0 1.6rem;max-width:100%;}'
-                '[data-testid="stVerticalBlock"]{gap:0.55rem;}</style>', unsafe_allow_html=True)
+                '[data-testid="stVerticalBlock"]{gap:0.55rem;}'
+                '.st-key-show_solutions{background:#F2F2F2;border:2px solid #1A2B4C;border-radius:8px;padding:8px 10px;}'
+                '.st-key-show_solutions p{font-size:18px !important;font-weight:700;}</style>', unsafe_allow_html=True)
     head, side = st.columns([6, 1], gap="medium")
     with side:
         st.image(qr_png(join_url()), width=170)
@@ -581,43 +591,53 @@ def screen_round1(show):
 
 @st.fragment(run_every="4s")
 def screen_round2():
-    """Runde 2 fuers Publikum: wie weit wir danebenliegen und wie uneinig wir beim selben Riss sind."""
+    """Runde 2 fuers Publikum: alle 17 Risse, damit jede Person ihre eigenen Schaetzungen findet.
+    Die neuesten Schaetzungen (letzte Person) sind farbig hervorgehoben."""
     stt = STORE.stats()
     errs = sorted(abs(v - x["truth"]) for x in stt["r2"] for v in x["values"])
-    rows = [x for x in stt["r2"] if x["values"]]
-    if not errs or not rows:
-        panel_title("Runde 2 · Wie breit ist der Riss?", "Noch zu wenige Schätzungen.")
+    rows = sorted(stt["r2"], key=lambda x: x["truth"])
+    if not errs:
+        panel_title("Runde 2 · Wie breit ist der Riss?", "Noch keine Schätzungen. Alle 17 Risse erscheinen hier, sobald geschätzt wird.")
         return
-    # die Risse mit den meisten Schaetzungen, sortiert nach tatsaechlicher Breite
-    rows = sorted(sorted(rows, key=lambda x: -len(x["values"]))[:6], key=lambda x: x["truth"])
-    widest = max(rows, key=lambda x: max(x["values"]) - min(x["values"]))
+    est = [x for x in rows if x["values"]]
+    widest = max(est, key=lambda x: max(x["values"]) - min(x["values"]))
     line = f"Im Schnitt liegen wir <b>{fmt(median(errs))} mm</b> daneben."
     if len(widest["values"]) >= 2 and max(widest["values"]) - min(widest["values"]) >= 0.3:
         line += (f" Beim Riss mit {fmt(widest['truth'])} mm reichen die Schätzungen von "
                  f"<b>{fmt(min(widest['values']))} bis {fmt(max(widest['values']))} mm</b>.")
     panel_title("Runde 2 · Wie breit ist der Riss?", line)
-    labels = [f"Riss mit {fmt(x['truth'])} mm<br><span style='font-size:15px'>{len(x['values'])} "
-              f"{'Schätzung' if len(x['values']) == 1 else 'Schätzungen'}</span>" for x in rows]
-    lo = [min(x["values"]) for x in rows]
-    hi = [max(x["values"]) for x in rows]
+
+    labels = [f"Riss {i}: {fmt(x['truth'])} mm" for i, x in enumerate(rows, start=1)]
+    pos = {x["id"]: lab for x, lab in zip(rows, labels)}
+    lo = [min(x["values"]) if x["values"] else None for x in rows]
+    hi = [max(x["values"]) if x["values"] else None for x in rows]
+    recent = STORE.recent_r2(5)
     fig = go.Figure()
-    fig.add_trace(go.Bar(orientation="h", y=labels, base=lo, x=[max(h - l, 0.06) for l, h in zip(lo, hi)],
-                         marker_color="#9AA5BD", width=0.5, name="Spanne der Schätzungen (kleinste bis grösste)",
-                         hoverinfo="skip"))
-    fig.add_trace(go.Scatter(y=labels, x=[x["truth"] for x in rows], mode="markers", name="Tatsächliche Breite (gemessen)",
-                             marker=dict(symbol="line-ns", size=46, color=RED, line=dict(color=RED, width=6))))
-    fig.add_trace(go.Scatter(y=labels, x=[max(h, x["truth"]) + 0.15 for h, x in zip(hi, rows)], mode="text", showlegend=False, hoverinfo="skip",
-                             text=[f"{fmt(l)} bis {fmt(h)} mm" if h - l >= 0.05 else f"{fmt(l)} mm" for l, h in zip(lo, hi)], textposition="middle right",
-                             textfont=dict(size=18, color="#1F1F1F")))
+    # Spanne nur dort, wo es mindestens zwei Schaetzungen gibt
+    fig.add_trace(go.Bar(orientation="h", y=labels, base=[l or 0 for l in lo],
+                         x=[(h - l) if len(x["values"]) >= 2 else 0 for l, h, x in zip(lo, hi, rows)],
+                         marker_color="#C9CFDC", width=0.6, name="Spanne", hoverinfo="skip"))
+    fig.add_trace(go.Scatter(y=[pos[x["id"]] for x in rows for _ in x["values"]], x=[v for x in rows for v in x["values"]],
+                             mode="markers", name="Schätzung", marker=dict(color=NAVY, size=10, opacity=0.7)))
+    if recent:
+        fig.add_trace(go.Scatter(y=[pos[i] for i, _ in recent], x=[v for _, v in recent], mode="markers",
+                                 name="Neueste Schätzungen",
+                                 marker=dict(color=AMBER, size=17, line=dict(color="#1F1F1F", width=1.5))))
+    fig.add_trace(go.Scatter(y=labels, x=[x["truth"] for x in rows], mode="markers", name="Tatsächliche Breite",
+                             marker=dict(symbol="line-ns", size=24, color=RED, line=dict(color=RED, width=5))))
+    fig.add_trace(go.Scatter(y=labels, x=[MAX_MM + 0.3] * len(rows), mode="text", showlegend=False, hoverinfo="skip",
+                             text=[("–" if l is None else f"{fmt(l)} mm" if h - l < 0.05 else f"{fmt(l)} bis {fmt(h)} mm")
+                                   for l, h in zip(lo, hi)], textposition="middle right",
+                             textfont=dict(size=15, color="#1F1F1F")))
     fig.update_layout(
-        height=560, margin=dict(l=190, r=10, t=50, b=50), plot_bgcolor="white", bargap=0.35,
-        font=dict(family="Arial", size=18, color="#1F1F1F"),
-        legend=dict(orientation="h", x=0, y=1.1, font=dict(size=18)),
-        xaxis=dict(range=[0, MAX_MM + 1.6], dtick=1, gridcolor="#E3E3E3", zeroline=False,
-                   title=dict(text="Rissbreite in mm", font=dict(size=18)), tickfont=dict(size=17)),
-        yaxis=dict(tickfont=dict(size=18), autorange="reversed", automargin=True),
+        height=650, margin=dict(l=10, r=10, t=40, b=40), plot_bgcolor="white", bargap=0.3,
+        font=dict(family="Arial", size=16, color="#1F1F1F"),
+        legend=dict(orientation="h", x=0, y=1.07, font=dict(size=16)),
+        xaxis=dict(range=[0, MAX_MM + 2.1], tickvals=list(range(0, MAX_MM + 1)), gridcolor="#E3E3E3", zeroline=False,
+                   title=dict(text="Rissbreite in mm", font=dict(size=16)), tickfont=dict(size=15)),
+        yaxis=dict(tickfont=dict(size=15), autorange="reversed", automargin=True),
     )
-    st.plotly_chart(fig, theme=None, config={"displayModeBar": False, "staticPlot": True}, key="r2spread")
+    st.plotly_chart(fig, theme=None, config={"displayModeBar": False, "staticPlot": True}, key="r2all")
 
 
 def card(value, label, color=NAVY):
